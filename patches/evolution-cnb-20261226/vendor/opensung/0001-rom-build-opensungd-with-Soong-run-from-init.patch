@@ -1,0 +1,318 @@
+From 09504509e24ccca7162b3f1970715c9ebed8c32e Mon Sep 17 00:00:00 2001
+From: Brick098TheFirst <noreply@github.com>
+Date: Sat, 26 Dec 2026 19:25:33 +0000
+Subject: [PATCH] rom: build opensungd with Soong, run from init in
+ /data/vendor/opensung
+
+ROM-only patch series for Evolution X (EvolutionX-t733), part 1 of 2.
+
+* State dir /data/vendor/opensung (was /data/adb/opensung, Magisk-only):
+  init creates it post-fs-data, opensungd.sh seeds config.conf from the
+  shipped template owned by system:input so the priv-app can edit it.
+* cc_binary opensungd (vendor) + android_app_import OpensungManager
+  (platform-signed priv-app, prebuilt APK in prebuilt/).
+* init service: opensungd.sh as root:opensungd, started at boot_completed.
+* SELinux: opensungd domain (input/uinput grab, sysfs probes, state dir,
+  system_app manager access, am broadcast), file_contexts.
+* Daemon reloads config.conf on mtime change and honours a control file
+  (restart/stop) written by the manager app, which has no root in a ROM
+  build; when disabled it idles instead of exiting (init owns lifetime)
+  and update_state() never blocks while enabled=0.
+* cursor file marks the installed static cursor overlay variant (dark).
+
+Host-verified: tests/test_logic.c passes (289 checks) against the patched
+source; the daemon idles when disabled, reloads config, restarts and
+stops via the control file.
+---
+ .gitignore             |  3 ++
+ Android.bp             | 35 ++++++++++++++++++++
+ cursor                 |  1 +
+ opensungd.rc           | 17 ++++++++++
+ opensungd.sh           | 12 +++++++
+ sepolicy/file_contexts |  2 ++
+ sepolicy/opensungd.te  | 46 ++++++++++++++++++++++++++
+ src/opensungd.c        | 73 +++++++++++++++++++++++++++++++++++++++---
+ 8 files changed, 185 insertions(+), 4 deletions(-)
+ create mode 100644 Android.bp
+ create mode 100644 cursor
+ create mode 100644 opensungd.rc
+ create mode 100755 opensungd.sh
+ create mode 100644 sepolicy/file_contexts
+ create mode 100644 sepolicy/opensungd.te
+
+diff --git a/.gitignore b/.gitignore
+index 8ca9737..09ed821 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -13,3 +13,6 @@ PalmRejectionFix-*.zip
+ 
+ # generated: cursor overlay sources, compiled overlays, zip staging
+ build/
++
++# ROM build: manager APK fetched/built into prebuilt/ (see Android.bp)
++prebuilt/
+diff --git a/Android.bp b/Android.bp
+new file mode 100644
+index 0000000..59562f1
+--- /dev/null
++++ b/Android.bp
+@@ -0,0 +1,35 @@
++// ROM build integration (Evolution X / EvolutionX-t733 patches only; the
++// Magisk module build in build.sh is unchanged and does not use this file).
++//
++// opensungd is built with Soong as a vendor binary and run by init as
++// /vendor/etc/opensung/opensungd.sh (see opensungd.rc). The manager app is
++// a prebuilt priv-app: it is a Gradle/Compose app that Soong cannot build,
++// so scripts/setup-build.sh in EvolutionX-t733 builds it from manager/
++// with Gradle (or downloads the pinned PalmRejectionFix release APK) into
++// prebuilt/opensung-manager.apk before the ROM build. It is signed with
++// the platform key here because the ROM patch sets
++// android:sharedUserId="android.uid.system".
++
++cc_binary {
++    name: "opensungd",
++    vendor: true,
++    srcs: ["src/opensungd.c"],
++    init_rc: ["opensungd.rc"],
++    cflags: [
++        "-std=gnu11",
++        "-Wall",
++        "-Wextra",
++        "-Wno-unused-parameter",
++    ],
++}
++
++android_app_import {
++    name: "OpensungManager",
++    apk: "prebuilt/opensung-manager.apk",
++    certificate: "platform",
++    privileged: true,
++    product_specific: true,
++    dex_preopt: {
++        enabled: false,
++    },
++}
+diff --git a/cursor b/cursor
+new file mode 100644
+index 0000000..4520e2f
+--- /dev/null
++++ b/cursor
+@@ -0,0 +1 @@
++dark
+diff --git a/opensungd.rc b/opensungd.rc
+new file mode 100644
+index 0000000..d56310b
+--- /dev/null
++++ b/opensungd.rc
+@@ -0,0 +1,17 @@
++# Opensung daemon (ROM build). The launcher script owns first-boot state
++# setup; init owns the lifetime. Started at boot_completed so input devices
++# and the package manager are up; the daemon itself also rescans /dev/input
++# every second, so an early start would work too.
++service opensungd /vendor/bin/sh /vendor/etc/opensung/opensungd.sh
++    class late_start
++    user root
++    group input
++    disabled
++    seclabel u:r:opensungd:s0
++
++on post-fs-data
++    mkdir /data/vendor/opensung 0770 system input
++    restorecon /data/vendor/opensung
++
++on property:sys.boot_completed=1
++    start opensungd
+diff --git a/opensungd.sh b/opensungd.sh
+new file mode 100755
+index 0000000..c89105a
+--- /dev/null
++++ b/opensungd.sh
+@@ -0,0 +1,12 @@
++#!/vendor/bin/sh
++# ROM launcher for opensungd (Magisk service.sh does the same job there).
++# First boot copies the shipped template; config.conf is owned by
++# system:input so the manager priv-app (android.uid.system) can edit it
++# directly - the daemon only reads it and reloads on change.
++STATE=/data/vendor/opensung
++mkdir -p "$STATE"
++[ -f "$STATE/config.conf" ] || cp /vendor/etc/opensung/default.conf "$STATE/config.conf"
++chown system:input "$STATE" "$STATE/config.conf" 2>/dev/null
++chmod 0770 "$STATE" 2>/dev/null
++chmod 0660 "$STATE/config.conf" 2>/dev/null
++exec /vendor/bin/opensungd -c "$STATE/config.conf" -s "$STATE" >> "$STATE/opensungd.log" 2>&1
+diff --git a/sepolicy/file_contexts b/sepolicy/file_contexts
+new file mode 100644
+index 0000000..21e0340
+--- /dev/null
++++ b/sepolicy/file_contexts
+@@ -0,0 +1,2 @@
++/data/vendor/opensung(/.*)?	u:object_r:opensungd_data_file:s0
++/vendor/bin/opensungd		u:object_r:opensungd_exec:s0
+diff --git a/sepolicy/opensungd.te b/sepolicy/opensungd.te
+new file mode 100644
+index 0000000..baa5f6a
+--- /dev/null
++++ b/sepolicy/opensungd.te
+@@ -0,0 +1,46 @@
++# Opensung daemon: blocks finger touch on the touch evdev node while an
++# S Pen hovers on the pen node (EVIOCGRAB), mirrors pen events through
++# uinput on combined nodes, and tells the manager app about hover state
++# with `am broadcast`. ROM build only (EvolutionX-t733 patches).
++
++type opensungd, domain;
++type opensungd_exec, exec_type, vendor_file_type, file_type;
++
++init_daemon_domain(opensungd)
++
++# evdev: pen nodes are read, touch nodes are grabbed while a pen hovers.
++allow opensungd input_device:chr_file { read write open ioctl getattr };
++# combined pen+touch nodes are mirrored through a virtual uinput device.
++allow opensungd uinput_device:chr_file { read write open ioctl getattr };
++
++# /proc/bus/input/devices (device classification probe in `opensungd -d`
++# and at every start).
++allow opensungd proc_input:file r_file_perms;
++
++# Screen-off probes: DRM dpms / backlight actual_brightness under sysfs,
++# and BT pen dock/charging state under /sys/class/power_supply.
++allow opensungd sysfs:file r_file_perms;
++allow opensungd sysfs:lnk_file r_file_perms;
++allow opensungd sysfs:dir r_dir_perms;
++
++# Bluetooth pen detection reads the bonded-device list.
++allow opensungd bluetooth_data_file:dir search;
++allow opensungd bluetooth_data_file:file r_file_perms;
++
++# State dir /data/vendor/opensung (config, status, log, control file).
++type opensungd_data_file, file_type, data_file_type, core_data_file_type;
++allow opensungd opensungd_data_file:dir create_dir_perms;
++allow opensungd opensungd_data_file:file create_file_perms;
++
++# Manager priv-app (android.uid.system, system_app domain) edits
++# config.conf / menu.json / exclude / foreground / control directly.
++allow system_app opensungd_data_file:dir { search read open getattr };
++allow system_app opensungd_data_file:file { read write open append getattr create unlink rename };
++
++# Hover broadcasts: the daemon shells out to `am` (app_process) without a
++# domain transition and talks binder to system_server as uid 0.
++allow opensungd system_file:file { read open execute execute_no_trans getattr };
++allow opensungd shell_exec:file { read open execute execute_no_trans getattr };
++allow opensungd app_process_exec:file { read open execute execute_no_trans getattr };
++allow opensungd servicemanager:service_manager find;
++binder_call(opensungd, system_server)
+diff --git a/src/opensungd.c b/src/opensungd.c
+index 164caca..260b8e3 100644
+--- a/src/opensungd.c
++++ b/src/opensungd.c
+@@ -53,7 +53,11 @@
+ #define MAX_TOUCH 8
+ #define MAX_PENS 2
+ 
+-#define DEFAULT_STATE_DIR "/data/adb/opensung"
++#define DEFAULT_STATE_DIR "/data/vendor/opensung"
++/* ROM build globals: config reload + manager control file (see rom_reload_check). */
++static char g_conf_path[256] = DEFAULT_STATE_DIR "/config.conf";
++static time_t g_conf_mtime = 0;
++
+ /* the companion app that draws the hover menu; "" or "off" disables the link */
+ #define DEFAULT_APP_PACKAGE "com.smileyface.opensung"
+ #define LOG_MAX_BYTES (512 * 1024)
+@@ -2577,6 +2581,53 @@ static int hover_idle_ms(void)
+     return g.npens > 0 ? pen_hover_idle_ms(&g.pens[0]) : HOVER_IDLE_NOTOOL_MS;
+ }
+ 
++/* ROM build only: pick up config changes made by the manager app (which has
++ * no root in a ROM build) and control requests written to
++ * <state>/control ("restart" releases input and forces a reload, "stop"
++ * exits). Called from the every-second scan in main(). This block is not in
++ * the Magisk build, which restarts the daemon through action.sh instead. */
++static void rom_reload_check(void)
++{
++    struct stat st;
++    char ctl[300];
++
++    snprintf(ctl, sizeof ctl, "%s/control", g.state_dir);
++    if (stat(ctl, &st) == 0) {
++        char cmd[32] = "";
++        FILE *fp = fopen(ctl, "r");
++
++        if (fp) {
++            if (fgets(cmd, sizeof cmd, fp)) {
++            }
++            fclose(fp);
++        }
++        unlink(ctl);
++        if (strstr(cmd, "stop") || strstr(cmd, "quit")) {
++            log_msg(LOG_INFO, "rom control: stop requested");
++            g_stop = 1;
++            return;
++        }
++        if (strstr(cmd, "restart")) {
++            log_msg(LOG_INFO, "rom control: restart requested, releasing input devices");
++            apply_block(0);
++            g.bs.blocked = 0;
++            g.bs.due = 0;
++            g_conf_mtime = 0;
++        }
++    }
++    if (stat(g_conf_path, &st) == 0 && st.st_mtime != g_conf_mtime) {
++        cfg_load(&g.cfg, g_conf_path);
++        g_conf_mtime = st.st_mtime;
++        g_log_level = g.cfg.log_level;
++        log_msg(LOG_INFO, "rom: config reloaded (%s)", g_conf_path);
++        if (!g.cfg.enabled && g.bs.blocked) {
++            apply_block(0);
++            g.bs.blocked = 0;
++            g.bs.due = 0;
++        }
++    }
++}
++
+ static void update_state(void)
+ {
+     int64_t now = now_ms();
+@@ -2659,6 +2710,14 @@ static void update_state(void)
+         log_msg(LOG_DEBUG, "not blocking: %s is exempt", g.exempt_pkg);
+     }
+ 
++    /* ROM build: the daemon idles instead of exiting when disabled (init
++     * owns its lifetime), so reloading the config can switch it back on. */
++    if (near && !g.cfg.enabled) {
++        near = 0;
++        g.near_transition = now;
++        snprintf(g.suppress, sizeof g.suppress, "palm rejection off");
++    }
++
+     if (g.cfg.watch_screen && now - g.last_screen >= 500) {
+         int off = screen_is_off(g.root);
+ 
+@@ -3200,10 +3259,15 @@ int main(int argc, char **argv)
+         return 0;
+     }
+ 
+-    if (!g.cfg.enabled && !trace_secs) {
+-        fprintf(stderr, "palmguard: disabled in %s\n", conf_path);
+-        return 0;
++    snprintf(g_conf_path, sizeof g_conf_path, "%s", conf_path);
++    {
++        struct stat st0;
++
++        if (stat(conf_path, &st0) == 0)
++            g_conf_mtime = st0.st_mtime;
+     }
++    if (!g.cfg.enabled && !trace_secs)
++        fprintf(stderr, "opensungd: disabled in %s (idling; config reload is active)\n", conf_path);
+ 
+     snprintf(log_path, sizeof log_path, "%s/opensungd.log", state_dir);
+     snprintf(pid_path, sizeof pid_path, "%s/opensungd.pid", state_dir);
+@@ -3264,6 +3328,7 @@ int main(int argc, char **argv)
+         if (now - g.last_scan >= 1000) {
+             g.last_scan = now;
+             scan_devices();
++            rom_reload_check();
+         }
+         prepare_pen();
+         grab_selftest();
+-- 
+2.39.5
+

@@ -1,0 +1,36 @@
+From a07badb08b855d8f252c9107957267a69b1b2818 Mon Sep 17 00:00:00 2001
+From: Brick098TheFirst <noreply@github.com>
+Date: Sat, 26 Dec 2026 19:26:10 +0000
+Subject: [PATCH] config: let tablet-wifi-only builds choose mini/pico GApps
+
+EvolutionX-t733, optional patch (apply only if the full GApps build
+overflows this tablet's 8321499136-byte dynamic-partitions group).
+
+common_full_phone.mk and common_full_tablet.mk already honour
+TARGET_USES_MINI_GAPPS / TARGET_USES_PICO_GAPPS; the wifi-only tablet
+variant always inherited gms_full_tablet_wifionly.mk. Mirror the phone
+pattern, keeping the full tablet set as the default when neither flag
+is set (WITH_GMS still defaults to true).
+---
+ config/common_full_tablet_wifionly.mk | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/config/common_full_tablet_wifionly.mk b/config/common_full_tablet_wifionly.mk
+index 5a8d1dc..0255254 100644
+--- a/config/common_full_tablet_wifionly.mk
++++ b/config/common_full_tablet_wifionly.mk
+@@ -9,5 +9,11 @@ $(call inherit-product, vendor/lineage/config/wifionly.mk)
+ # GMS
+ WITH_GMS ?= true
+ ifeq ($(WITH_GMS),true)
++ifeq ($(TARGET_USES_MINI_GAPPS),true)
++$(call inherit-product, vendor/gms/gms_mini.mk)
++else ifeq ($(TARGET_USES_PICO_GAPPS),true)
++$(call inherit-product, vendor/gms/gms_pico.mk)
++else
+ $(call inherit-product, vendor/gms/gms_full_tablet_wifionly.mk)
+ endif
++endif
+-- 
+2.39.5
+

@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Local manifest for Evolution X (cnb / Android 17) on gts7fewifi.
+  Copy to .repo/local_manifests/gts7fewifi.xml in a synced Evolution X
+  tree (scripts/setup-build.sh does this), then `repo sync`.
+
+  This pins only the projects that differ from the upstream Evolution X
+  cnb manifest (https://github.com/Evolution-X/manifest, branch cnb,
+  which tracks lineage-24.0 / android-17.0.0_r1 and already carries
+  packages/apps/Evolver, vendor/lineage = vendor_evolution,
+  vendor/gms = vendor_gms, vendor/pixel-style, frameworks/base fork,
+  Settings fork, Updater, GameSpace, LMOFreeform, FaceUnlock, ...).
+  Everything else comes from upstream at sync time.
+
+  Device/kernel/vendor pins are the lineage-24.0-ss heads the last
+  LineageOS 24.0 release (24.0-20261209) was built from, plus
+  PalmRejectionFix (Opensung) at its 2.7.0-development head.
+  Apply patches/evolution-cnb-20261226/ on top (setup-build.sh does).
+-->
+<manifest>
+  <remote name="sujant" fetch="https://github.com/Sujant-h"/>
+  <remote name="brick" fetch="https://github.com/Brick098TheFirst"/>
+  <remote name="private" fetch="ssh://git@github.com"/>
+
+  <!-- Device tree (Sujant-h fork of Bush-cat's bring-up, lineage-24.0-ss).
+       Its lineage_gts7fewifi.mk inherits
+       vendor/lineage/config/common_full_tablet_wifionly.mk, which under
+       Evolution X is vendor_evolution: WITH_GMS defaults to true there,
+       so the full Pixel GApps set (vendor/gms) and the Evolver (via the
+       Settings fork) come with the build. No evolution_*.mk needed on cnb;
+       the lunch target stays lineage_gts7fewifi-cp2a-*. -->
+  <project name="android_device_samsung_gts7fewifi" path="device/samsung/gts7fewifi"
+           remote="sujant" revision="f550c7a24ad12d88c81a64781ea6e8109d2c7570"
+           upstream="lineage-24.0-ss" dest-branch="lineage-24.0-ss"
+           groups="local::gts7fewifi">
+    <annotation name="upstream-url" value="https://github.com/Bush-cat/android_device_samsung_gts7fewifi"/>
+  </project>
+
+  <!-- sm7325 common device tree -->
+  <project name="android_device_samsung_sm7325-common" path="device/samsung/sm7325-common"
+           remote="sujant" revision="565ec122d44c91aa34da35b748eb859b880bedc7"
+           upstream="lineage-24.0-ss" dest-branch="lineage-24.0-ss"
+           groups="local::gts7fewifi"/>
+
+  <!-- Kernel (GPL) -->
+  <project name="android_kernel_samsung_sm7325" path="kernel/samsung/sm7325"
+           remote="sujant" revision="4948d4a76f7e523348ce386a37366428dc0bc36a"
+           upstream="lineage-24.0-ss" dest-branch="lineage-24.0-ss"
+           groups="local::gts7fewifi"/>
+
+  <!-- Common Samsung vendor blobs (public half) -->
+  <project name="proprietary_vendor_samsung_sm7325-common" path="vendor/samsung/sm7325-common"
+           remote="sujant" revision="092906f2ade809e14612f01d0051723f304b37d2"
+           upstream="lineage-24.0-ss" dest-branch="lineage-24.0-ss"
+           groups="local::gts7fewifi">
+    <annotation name="upstream-url" value="https://github.com/Bush-cat/proprietary_vendor_samsung_sm7325-common"/>
+  </project>
+
+  <!-- Opensung / PalmRejectionFix: palm rejection daemon + manager app.
+       ROM patches in patches/evolution-cnb-20261226/vendor/opensung/
+       turn the Magisk module tree into vendor/opensung. -->
+  <project name="PalmRejectionFix" path="vendor/opensung"
+           remote="brick" revision="ff28efc9a793afccfae5dd6cd40941c2079b657c"
+           upstream="main" dest-branch="main"
+           groups="local::gts7fewifi"/>
+
+  <!--
+    vendor/samsung/gts7fewifi (device-specific blobs) is NOT public and
+    cannot be pinned here. Extract it from a tablet on stock firmware
+    T733XXS9DYF1 before building, as before:
+
+        cd device/samsung/gts7fewifi
+        ./extract-files.py            # writes ../../vendor/samsung/gts7fewifi
+
+    Do not commit the result to a public remote.
+    If you keep it in a private repo, add a project for it here with
+    remote="private" (ssh://git@github.com) pinned to your commit.
+  -->
+</manifest>

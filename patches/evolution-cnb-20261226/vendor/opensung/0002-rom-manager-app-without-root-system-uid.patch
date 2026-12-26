@@ -1,0 +1,371 @@
+From d994acb3ff6d87be8dfa07f3de8905830ad19e38 Mon Sep 17 00:00:00 2001
+From: Brick098TheFirst <noreply@github.com>
+Date: Sat, 26 Dec 2026 19:25:57 +0000
+Subject: [PATCH] rom: manager app without root (system uid, direct state-dir
+ IO)
+
+ROM-only patch series for Evolution X (EvolutionX-t733), part 2 of 2.
+
+The Magisk build's app is an ordinary untrusted app that does everything
+through su. In the ROM it is a platform-signed priv-app with
+android:sharedUserId="android.uid.system", so:
+
+* ModuleConfig: STATE_DIR=/data/vendor/opensung, MODULE_DIR=/vendor/etc/opensung
+  (template is default.conf there); applyNow() writes the daemon control
+  file instead of running action.sh; logTail/daemonRunning read the state
+  dir directly with the su path as fallback.
+* Root.readFile/readBytes/writeFile/writeBytes: direct java.io.File IO
+  first (system_app + opensungd_data_file policy), su fallback unchanged.
+* Daemon.restart(): control-file restart (daemon releases the grab and
+  reloads), no kill.
+* Cursor: variant/installed/pen-files read from the shipped ROM files
+  (/vendor/etc/opensung/cursor, /product/overlay/OpensungCursor.apk,
+  /vendor/usr/idc); Show touches via the settings command directly,
+  su fallback.
+* ScreenshotA11yService.enable(): settings command directly first
+  (WRITE_SECURE_SETTINGS from privapp-permissions), root script fallback.
+* PenButton key actions and Screenshot root capture try the direct
+  binary first (INJECT_EVENTS / CAPTURE_VIDEO_OUTPUT via privapp),
+  su fallback unchanged.
+* AndroidManifest: android:sharedUserId="android.uid.system" (requires
+  the platform signature from Android.bp and the privapp permissions).
+
+Not host-compiled (no Android SDK here): build with Gradle via
+EvolutionX-t733 scripts/setup-build.sh, which is also where a first
+on-device pass (SELinux denials, sharedUserId) is documented.
+---
+ manager/src/main/AndroidManifest.xml          |  3 +-
+ .../java/dev/brick/opensung/core/Cursor.kt    | 40 +++++++++++--------
+ .../java/dev/brick/opensung/core/Daemon.kt    |  9 ++++-
+ .../dev/brick/opensung/core/ModuleConfig.kt   | 39 +++++++++++++-----
+ .../java/dev/brick/opensung/core/PenButton.kt |  5 ++-
+ .../main/java/dev/brick/opensung/core/Root.kt | 32 +++++++++++----
+ .../dev/brick/opensung/core/Screenshot.kt     |  4 +-
+ .../opensung/core/ScreenshotA11yService.kt    | 18 +++++++++
+ .../java/dev/brick/opensung/ui/SettingsTab.kt |  4 +-
+ 9 files changed, 114 insertions(+), 40 deletions(-)
+
+diff --git a/manager/src/main/AndroidManifest.xml b/manager/src/main/AndroidManifest.xml
+index 5875ff4..2ea9d20 100644
+--- a/manager/src/main/AndroidManifest.xml
++++ b/manager/src/main/AndroidManifest.xml
+@@ -1,5 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    android:sharedUserId="android.uid.system">
+ 
+     <!-- the hover icon and the pen menu are overlay windows -->
+     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+diff --git a/manager/src/main/java/dev/brick/opensung/core/Cursor.kt b/manager/src/main/java/dev/brick/opensung/core/Cursor.kt
+index d8107c6..2aaea5f 100644
+--- a/manager/src/main/java/dev/brick/opensung/core/Cursor.kt
++++ b/manager/src/main/java/dev/brick/opensung/core/Cursor.kt
+@@ -1,5 +1,7 @@
+ package dev.brick.opensung.core
+ 
++import java.io.File
++
+ /**
+  * The pen cursor, as far as the app is concerned: it does not own it.
+  *
+@@ -19,8 +21,12 @@ package dev.brick.opensung.core
+  */
+ object Cursor {
+ 
+-    private const val MODULE = ModuleConfig.MODULE_DIR
+-    private const val STORE = "$MODULE/cursor"
++    // ROM build: the variant marker and the static overlay are shipped in
++    // the ROM (/vendor/etc/opensung/cursor, /product/overlay/OpensungCursor.apk,
++    // dark by default), not chosen by a module installer.
++    private const val VARIANT_FILE = "/vendor/etc/opensung/cursor"
++    private const val OVERLAY = "/product/overlay/OpensungCursor.apk"
++    private const val IDC_DIR = "/vendor/usr/idc"
+ 
+     data class Snapshot(
+         /** "dark" or "light": what the installer chose, if the files say so */
+@@ -34,24 +40,24 @@ object Cursor {
+ 
+     /** Everything the app shows about the pen input, from one root call. */
+     fun snapshot(): Snapshot {
+-        val raw = Root.su(
+-            "cat '$STORE/active' 2>/dev/null; echo ---; " +
+-                "test -f '$MODULE/system/product/overlay/OpensungCursor.apk' && echo yes; echo ---; " +
+-                "settings get system show_touches 2>/dev/null; echo ---; " +
+-                "ls '$MODULE/system/usr/idc' 2>/dev/null"
+-        ).out
+-        val parts = raw.split("---")
+-        fun lines(index: Int) = parts.getOrNull(index).orEmpty()
+-            .lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
++        val variant = runCatching { File(VARIANT_FILE).readText().trim() }
++            .getOrNull()?.takeIf { it.isNotEmpty() }
++        val penFiles = runCatching {
++            File(IDC_DIR).listFiles()?.count { it.name.endsWith(".idc") } ?: 0
++        }.getOrDefault(0)
++        val showRaw = Root.run("settings", "get", "system", "show_touches").out.trim()
+         return Snapshot(
+-            variant = lines(0).firstOrNull(),
+-            installed = lines(1).firstOrNull() == "yes",
+-            showTouches = lines(2).firstOrNull() == "1",
+-            penFiles = lines(3).count { it.endsWith(".idc") },
++            variant = variant,
++            installed = File(OVERLAY).exists(),
++            showTouches = showRaw == "1",
++            penFiles = penFiles,
+         )
+     }
+ 
+     /** Show touches is what the hover dot is gated on; the overlay hides finger dots. */
+-    fun setShowTouches(on: Boolean): Boolean =
+-        Root.su("settings put system ${if (on) "show_touches 1" else "show_touches 0"}").ok
++    fun setShowTouches(on: Boolean): Boolean {
++        val v = if (on) "1" else "0"
++        return Root.run("settings", "put", "system", "show_touches", v).ok ||
++            Root.su("settings put system show_touches $v").ok
++    }
+ }
+diff --git a/manager/src/main/java/dev/brick/opensung/core/Daemon.kt b/manager/src/main/java/dev/brick/opensung/core/Daemon.kt
+index d1cd2c6..8979e6f 100644
+--- a/manager/src/main/java/dev/brick/opensung/core/Daemon.kt
++++ b/manager/src/main/java/dev/brick/opensung/core/Daemon.kt
+@@ -20,8 +20,15 @@ object Daemon {
+      * be brought back - the caller shows the outcome rather than assuming success.
+      */
+     fun restart(): Boolean {
+-        Root.su("kill \$(cat ${ModuleConfig.STATE_DIR}/opensungd.pid) 2>/dev/null; sleep 1")
++        // ROM build: ask the daemon itself to release the grab and reload
++        // (control file, see rom_reload_check). The Magisk build kills the
++        // pid and lets service.sh bring it back; there is no su here.
+         ModuleConfig.applyNow()
++        var waited = 0
++        while (waited < 20 && !ModuleConfig.daemonRunning()) {
++            Thread.sleep(250)
++            waited++
++        }
+         return ModuleConfig.daemonRunning()
+     }
+ }
+diff --git a/manager/src/main/java/dev/brick/opensung/core/ModuleConfig.kt b/manager/src/main/java/dev/brick/opensung/core/ModuleConfig.kt
+index 27a1b35..bd9d264 100644
+--- a/manager/src/main/java/dev/brick/opensung/core/ModuleConfig.kt
++++ b/manager/src/main/java/dev/brick/opensung/core/ModuleConfig.kt
+@@ -10,13 +10,16 @@ import java.io.File
+  */
+ object ModuleConfig {
+ 
+-    const val STATE_DIR = "/data/adb/opensung"
++    // ROM build: /data/vendor/opensung (created by init, labelled
++    // opensungd_data_file). The Magisk build uses /data/adb/opensung.
++    const val STATE_DIR = "/data/vendor/opensung"
+     const val CONFIG = "$STATE_DIR/config.conf"
+     const val STATUS = "$STATE_DIR/status"
+     const val LOG = "$STATE_DIR/opensungd.log"
+     const val MENU = "$STATE_DIR/menu.json"
+     const val ACTION_SH = "/data/adb/modules/opensung/action.sh"
+-    const val MODULE_DIR = "/data/adb/modules/opensung"
++    // ROM build: shipped files live in /vendor/etc/opensung.
++    const val MODULE_DIR = "/vendor/etc/opensung"
+ 
+     /** Which packages are exempt from palm rejection (one per line, read by the daemon). */
+     const val EXCLUDE = "$STATE_DIR/exclude"
+@@ -46,7 +49,7 @@ object ModuleConfig {
+      * called from a row the user taps, never automatically.
+      */
+     fun reset(cacheDir: File): Boolean {
+-        val template = Root.readFile("$MODULE_DIR/config/default.conf")
++        val template = Root.readFile("$MODULE_DIR/default.conf")
+         if (template.isBlank()) return false
+         if (!Root.writeFile(CONFIG, template, cacheDir)) return false
+         applyNow()
+@@ -64,7 +67,7 @@ object ModuleConfig {
+         var text = readConfig()
+         if (text.isBlank()) {
+             // the daemon has never run: fall back to the shipped template
+-            text = Root.readFile("$MODULE_DIR/config/default.conf")
++            text = Root.readFile("$MODULE_DIR/default.conf")
+         }
+         if (text.isBlank()) return false
+         val line = Regex("(?m)^(\\s*" + Regex.escape(key) + "\\s*=\\s*).*$")
+@@ -82,7 +85,14 @@ object ModuleConfig {
+         setValue("enabled", if (on) "1" else "0", cacheDir)
+ 
+     fun applyNow() {
+-        Root.su("test -f $ACTION_SH && sh $ACTION_SH >/dev/null 2>&1")
++        // ROM build: no root and no Magisk action.sh. The daemon polls the
++        // control file every second and reloads config.conf on change
++        // (see rom_reload_check in opensungd.c, ROM patch 1/2).
++        val wrote = runCatching {
++            File("$STATE_DIR/control").writeText("restart\n")
++            true
++        }.getOrDefault(false)
++        if (!wrote) Root.su("test -f $ACTION_SH && sh $ACTION_SH >/dev/null 2>&1")
+     }
+ 
+     /** key=value pairs from the status file the daemon rewrites as it works. */
+@@ -95,10 +105,21 @@ object ModuleConfig {
+             }
+             .toMap()
+ 
+-    fun logTail(lines: Int = 40): String =
+-        Root.su("tail -n $lines $LOG 2>/dev/null").out
++    fun logTail(lines: Int = 40): String {
++        val direct = runCatching {
++            File(LOG).readLines().takeLast(lines).joinToString("\n")
++        }.getOrNull()
++        return if (!direct.isNullOrEmpty()) direct
++        else Root.su("tail -n $lines $LOG 2>/dev/null").out
++    }
+ 
+-    fun daemonRunning(): Boolean =
+-        Root.su("test -f $STATE_DIR/opensungd.pid && kill -0 \$(cat $STATE_DIR/opensungd.pid) 2>/dev/null && echo yes").out
++    fun daemonRunning(): Boolean {
++        val direct = runCatching {
++            val pid = File("$STATE_DIR/opensungd.pid").readText().trim().toIntOrNull()
++            pid != null && File("/proc/$pid").exists()
++        }.getOrDefault(false)
++        if (direct) return true
++        return Root.su("test -f $STATE_DIR/opensungd.pid && kill -0 \$(cat $STATE_DIR/opensungd.pid) 2>/dev/null && echo yes").out
+             .contains("yes")
++    }
+ }
+diff --git a/manager/src/main/java/dev/brick/opensung/core/PenButton.kt b/manager/src/main/java/dev/brick/opensung/core/PenButton.kt
+index 2c4710b..2471a9f 100644
+--- a/manager/src/main/java/dev/brick/opensung/core/PenButton.kt
++++ b/manager/src/main/java/dev/brick/opensung/core/PenButton.kt
+@@ -36,7 +36,10 @@ object PenButton {
+ 
+             "key" -> {
+                 val command = keyCommand(action.value)
+-                if (command == null) null else if (Root.su(command).ok) null else "Action failed"
++                if (command == null) null
++                else if (Root.run(*command.split(" ").toTypedArray()).ok ||
++                    Root.su(command).ok
++                ) null else "Action failed"
+             }
+ 
+             // The daemon owns palm rejection, so this flips the same config key the
+diff --git a/manager/src/main/java/dev/brick/opensung/core/Root.kt b/manager/src/main/java/dev/brick/opensung/core/Root.kt
+index d12b21d..543f6ac 100644
+--- a/manager/src/main/java/dev/brick/opensung/core/Root.kt
++++ b/manager/src/main/java/dev/brick/opensung/core/Root.kt
+@@ -60,20 +60,33 @@ object Root {
+     /** Run a shell script as root. */
+     fun su(script: String): Result = run("su", "-c", script)
+ 
+-    fun readFile(path: String): String = su("cat '$path' 2>/dev/null").out
++    fun readFile(path: String): String {
++        // ROM build first: as android.uid.system the app can read the state
++        // dir and /vendor/etc directly (privapp permissions + SELinux).
++        val direct = runCatching { File(path).readText() }.getOrNull()
++        return if (!direct.isNullOrEmpty()) direct else su("cat '$path' 2>/dev/null").out
++    }
+ 
+     /** Read a binary file as root (a pointer image, typically). */
+-    fun readBytes(path: String): ByteArray? = try {
+-        val process = ProcessBuilder("su", "-c", "cat '$path' 2>/dev/null").start()
+-        val bytes = process.inputStream.use { it.readBytes() }
+-        process.waitFor()
+-        if (bytes.isEmpty()) null else bytes
+-    } catch (t: Throwable) {
+-        null
++    fun readBytes(path: String): ByteArray? {
++        // ROM build first (see readFile); su path below stays as fallback.
++        val direct = runCatching { File(path).readBytes() }.getOrNull()
++        if (!direct.isNullOrEmpty()) return direct
++        return try {
++            val process = ProcessBuilder("su", "-c", "cat '$path' 2>/dev/null").start()
++            val bytes = process.inputStream.use { it.readBytes() }
++            process.waitFor()
++            if (bytes.isEmpty()) null else bytes
++        } catch (t: Throwable) {
++            null
++        }
+     }
+ 
+     /** Write binary content as root, through a temp file in our own cache. */
+     fun writeBytes(path: String, bytes: ByteArray, cacheDir: File): Boolean {
++        // ROM build first (see readFile).
++        val direct = runCatching { File(path).writeBytes(bytes); true }.getOrDefault(false)
++        if (direct) return true
+         val tmp = File(cacheDir, "blob-${System.nanoTime()}.tmp")
+         return try {
+             tmp.writeBytes(bytes)
+@@ -91,6 +104,9 @@ object Root {
+      * content through the shell would need quoting, a file needs none.
+      */
+     fun writeFile(path: String, content: String, cacheDir: File): Boolean {
++        // ROM build first (see readFile).
++        val direct = runCatching { File(path).writeText(content); true }.getOrDefault(false)
++        if (direct) return true
+         val tmp = File(cacheDir, "write-${System.nanoTime()}.tmp")
+         return try {
+             tmp.writeText(content)
+diff --git a/manager/src/main/java/dev/brick/opensung/core/Screenshot.kt b/manager/src/main/java/dev/brick/opensung/core/Screenshot.kt
+index 614c07f..2551475 100644
+--- a/manager/src/main/java/dev/brick/opensung/core/Screenshot.kt
++++ b/manager/src/main/java/dev/brick/opensung/core/Screenshot.kt
+@@ -57,7 +57,9 @@ object Screenshot {
+ 
+         // capture to our cache first: screencap writes a PNG (screencap -p)
+         val tmp = File(context.cacheDir, name)
+-        val shot = Root.run("su", "-c", "screencap -p '${tmp.absolutePath}'")
++        val directShot = Root.run("/system/bin/screencap", "-p", tmp.absolutePath)
++        val shot = if (directShot.ok && tmp.length() > 0) directShot
++        else Root.run("su", "-c", "screencap -p '${tmp.absolutePath}'")
+         val bitmap: Bitmap? = if (shot.ok && tmp.length() > 0) {
+             BitmapFactory.decodeFile(tmp.absolutePath)
+         } else {
+diff --git a/manager/src/main/java/dev/brick/opensung/core/ScreenshotA11yService.kt b/manager/src/main/java/dev/brick/opensung/core/ScreenshotA11yService.kt
+index 049c1e6..5b1df86 100644
+--- a/manager/src/main/java/dev/brick/opensung/core/ScreenshotA11yService.kt
++++ b/manager/src/main/java/dev/brick/opensung/core/ScreenshotA11yService.kt
+@@ -70,6 +70,24 @@ class ScreenshotA11yService : AccessibilityService() {
+          * rather than replacing it, so the user's other accessibility services survive.
+          */
+         fun enable(cacheDir: File?): Boolean {
++            // ROM build first: as android.uid.system with WRITE_SECURE_SETTINGS
++            // (privapp-permissions), `settings` works without su.
++            val cur = Root.run(
++                "settings", "get", "secure", "enabled_accessibility_services"
++            ).out.trim()
++            val base = if (cur.isEmpty() || cur == "null") "" else cur
++            if (base.split(":").contains(COMPONENT)) {
++                Root.run("settings", "put", "secure", "accessibility_enabled", "1")
++                return true
++            }
++            val next = if (base.isEmpty()) COMPONENT else "$base:$COMPONENT"
++            if (Root.run(
++                    "settings", "put", "secure", "enabled_accessibility_services", next
++                ).ok
++            ) {
++                Root.run("settings", "put", "secure", "accessibility_enabled", "1")
++                return true
++            }
+             val script =
+                 "cur=\$(settings get secure enabled_accessibility_services 2>/dev/null); " +
+                     "[ \"\$cur\" = \"null\" ] && cur=; " +
+diff --git a/manager/src/main/java/dev/brick/opensung/ui/SettingsTab.kt b/manager/src/main/java/dev/brick/opensung/ui/SettingsTab.kt
+index 2e391b6..463253c 100644
+--- a/manager/src/main/java/dev/brick/opensung/ui/SettingsTab.kt
++++ b/manager/src/main/java/dev/brick/opensung/ui/SettingsTab.kt
+@@ -47,7 +47,7 @@ fun SettingsTab(
+             )
+             Note(
+                 "Debug adds every device probe, trace every pen and finger event. The log " +
+-                    "is at /data/adb/opensung/opensungd.log and the Action button prints a report."
++                    "is at /data/vendor/opensung/opensungd.log."
+             )
+         }
+ 
+@@ -57,7 +57,7 @@ fun SettingsTab(
+                 if (state.screenshotService) {
+                     "System screenshot (flash, thumbnail, editor)"
+                 } else {
+-                    "Root capture - the accessibility service is not connected"
++                    "Capture fallback - the accessibility service is not connected"
+                 },
+             )
+             Note(
+-- 
+2.39.5
+

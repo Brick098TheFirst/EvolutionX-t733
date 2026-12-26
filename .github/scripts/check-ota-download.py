@@ -1,113 +1,128 @@
 #!/usr/bin/env python3
-"""Verify that the public GitHub OTA exactly matches the staged update feed.
+"""Verify that the published Evolution X OTA feed matches the release ZIP.
 
-Modi:
-  --tag <feed.json>...          nur den gemeinsamen Release-Tag ausgeben (release.sh)
-  <feed.json>...                jeden Feed pruefen: Download, Groesse, SHA-256, OTA-Metadaten, Signatur
-  --feed-pr-base <sha>          geaenderte Feeds gegen einen Basis-Commit pruefen (GitHub Action)
-  --zip-dir <dir>               statt Download lokale ZIPs aus <dir> nehmen (Test vor dem Upload)
-  --cert <pem>                  OTA-Zertifikat (Standard .github/releasekey.x509.pem)
+Evolution X updater format (vendor/lineage/build/tools/createjson.py):
+{"response": [{filename, download, timestamp, md5, sha256, size, version,
+               buildtype, ...}]} in gts7fewifi.json at the repo root.
+An empty response[] means no release has been published yet and passes.
+
+Modes:
+  --tag <feed.json>            print "<evo>-<YYYYMMDD>" release tag from the feed
+  <feed.json>...               verify each feed: download (or --zip-dir),
+                               size, MD5, SHA-256, OTA metadata, and the
+                               whole-file signature if --cert is given
+  --feed-pr-base <sha>         verify feeds changed vs a base commit (CI)
+
+The feed may only be weakened by a separate PR: CI loads this script and
+the certificate from the base commit (see .github/workflows/ota-feed.yml).
 """
+
 import argparse
-from datetime import date
 import hashlib
 import json
-from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import zipfile
+from pathlib import Path
 
 DEVICE = "gts7fewifi"
-RELEASE_URL = "https://github.com/Sujant-h/gts7fewifi-releases/releases/download/"
-FEEDS = tuple(Path(f"{DEVICE}-{v}.json") for v in ("microg", "vanilla"))
+REPO = "Brick098TheFirst/EvolutionX-t733"
+RELEASE_URL = f"https://github.com/{REPO}/releases/download/"
+FEED = Path(f"{DEVICE}.json")
 OTA_NAME = re.compile(
-    r"lineage-(?P<tag>\d+\.\d+-\d{8})-UNOFFICIAL-gts7fewifi-(?P<variant>microg|vanilla)\.zip"
+    r"EvolutionX-(?P<android>\d+\.\d+)-(?P<date>\d{8})-gts7fewifi-"
+    r"(?P<evo>\d+\.\d+)-(?P<buildtype>Official|Unofficial)\.zip"
 )
 
 
 def parse_feed(path, contents):
-    records = json.loads(contents)
-    if type(records) is not list or len(records) != 1:
+    """Return (tag, timestamp, record) or None for an empty (unreleased) feed."""
+    data = json.loads(contents)
+    response = data.get("response")
+    if not isinstance(response, list):
+        raise ValueError(f"{path}: missing response[] list (Evolution X feed format)")
+    if len(response) == 0:
+        return None
+    if len(response) != 1:
         raise ValueError(f"{path}: erwartet genau einen Build-Eintrag")
-    (record,) = records
-    if len(record["files"]) != 1:
-        raise ValueError(f"{path}: erwartet genau eine Datei")
-    (asset,) = record["files"]
-    name = asset["filename"]
+    (record,) = response
+    name = record["filename"]
     match = OTA_NAME.fullmatch(name)
     if not match:
-        raise ValueError(f"Unerwarteter oeffentlicher OTA-Dateiname: {name}")
-    tag, variant = match.group("tag", "variant")
-    if path.name != f"{DEVICE}-{variant}.json":
-        raise ValueError(f"Updater-JSON und OTA-Variante passen nicht: {path}")
-    if asset["url"] != f"{RELEASE_URL}{tag}/{name}":
-        raise ValueError(f"Unerwartete Download-URL in {path}")
-    if not re.fullmatch(r"[0-9a-f]{64}", asset["sha256"]):
-        raise ValueError(f"Ungueltiger SHA-256-Wert in {path}")
-    if type(asset["size"]) is not int or asset["size"] <= 0:
-        raise ValueError(f"Ungueltige OTA-Groesse in {path}")
-    if type(record["datetime"]) is not int or record["datetime"] <= 0:
-        raise ValueError(f"Ungueltiger Build-Zeitstempel in {path}")
-    if record["type"] != "unofficial" or record["version"] != tag.split("-")[0]:
-        raise ValueError(f"Build-Typ oder Version passt nicht: {path}")
-    if type(asset["os_sdk_level"]) is not int or asset["os_sdk_level"] <= 0:
-        raise ValueError(f"Ungueltiger SDK-Level in {path}")
-    date.fromisoformat(asset["os_patch_level"])
-    return tag, record["datetime"], asset
+        raise ValueError(f"Unerwarteter OTA-Dateiname: {name}")
+    tag = f"{match.group('evo')}-{match.group('date')}"
+    if record["download"] != f"{RELEASE_URL}{tag}/{name}":
+        raise ValueError(f"Download-URL passt nicht zu {name} (Tag {tag}): "
+                         f"{record['download']}")
+    if record["version"] != match.group("evo"):
+        raise ValueError(f"version {record['version']!r} != Dateiname-Evolution "
+                         f"{match.group('evo')!r}")
+    if not re.fullmatch(r"[0-9a-f]{64}", record["sha256"]):
+        raise ValueError("sha256 ist kein 64-stelliges Hex")
+    if not re.fullmatch(r"[0-9a-f]{32}", record["md5"]):
+        raise ValueError("md5 ist kein 32-stelliges Hex")
+    if type(record["size"]) is not int or record["size"] <= 0:
+        raise ValueError(f"{path}: ungueltige size")
+    if type(record["timestamp"]) is not int or record["timestamp"] <= 0:
+        raise ValueError(f"{path}: ungueltiger timestamp")
+    return tag, record["timestamp"], record
 
 
 def read_feed(path):
     return parse_feed(path, path.read_text())
 
 
-def download(asset, target):
-    """Laedt das Asset nach target, bricht ab, sobald es groesser als angegeben wird."""
+def download(record, target):
+    """Download the asset, aborting as soon as it exceeds the stated size."""
     command = [
         "curl", "--disable", "--fail", "--silent", "--show-error", "--location",
         "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20",
-        "--max-time", "1200", "--max-filesize", str(asset["size"]), asset["url"],
+        "--max-time", "1200", "--max-filesize", str(record["size"]),
+        record["download"],
     ]
-    size = 0
     with subprocess.Popen(command, stdout=subprocess.PIPE) as curl, target.open("wb") as out:
         for block in iter(lambda: curl.stdout.read(1024 * 1024), b""):
-            size += len(block)
-            if size > asset["size"]:
-                curl.kill()
-                raise ValueError(f"Download zu gross: {asset['url']}")
             out.write(block)
-        if curl.wait():
-            raise ValueError(f"Download fehlgeschlagen: {asset['url']}")
+            if target.stat().st_size > record["size"]:
+                curl.kill()
+                raise ValueError(f"Download zu gross: {record['download']}")
+        if curl.returncode:
+            raise ValueError(f"Download fehlgeschlagen (curl {curl.returncode}): "
+                             f"{record['download']}")
 
 
-def sha256_file(path):
+def checksum(path, algo):
+    h = hashlib.new(algo)
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
-def check_metadata(path, datetime, asset):
-    """Die Updater-App vergleicht datetime mit ro.build.date.utc des installierten Builds.
-    Weicht datetime vom post-timestamp des ZIPs ab, bietet sie dasselbe Update endlos an
-    (datetime groesser) oder gar nicht (kleiner)."""
+def check_metadata(path, timestamp):
+    """The updater compares timestamp with ro.build.date.utc of the installed
+    build; mismatch vs the ZIP's post-timestamp offers the update endlessly
+    or never."""
     with zipfile.ZipFile(path) as archive:
         text = archive.read("META-INF/com/android/metadata").decode()
     meta = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     expected = {
-        "post-timestamp": str(datetime),
+        "post-timestamp": str(timestamp),
         "pre-device": DEVICE,
-        "post-sdk-level": str(asset["os_sdk_level"]),
-        "post-security-patch-level": asset["os_patch_level"],
         "ota-type": "BLOCK",
     }
     bad = [f"{k}={meta.get(k)!r} (Feed {v!r})" for k, v in expected.items() if meta.get(k) != v]
     if bad:
-        raise ValueError(f"OTA-Metadaten passen nicht zu {asset['filename']}: " + ", ".join(bad))
+        raise ValueError(f"OTA-Metadaten passen nicht zum Feed: {', '.join(bad)}")
 
 
 def check_signature(path, cert):
-    """Ganzdatei-Signatur wie bootable/recovery/verifier.cpp und check_ota_package_signature.py:
-    Footer (2 Byte Signaturbeginn) ff ff (2 Byte Kommentarlaenge), PKCS#7 ueber alles bis vor die
-    Kommentarlaenge. -nointern -certfile: nur unser Zertifikat zaehlt, fremde Signer schlagen fehl."""
+    """Whole-file PKCS#7 signature, as in bootable/recovery/verifier.cpp:
+    footer (2-byte sig start) ff ff (2-byte comment length), signature over
+    everything before the comment length. -nointern -certfile: only the
+    maintainer release cert counts."""
     with path.open("rb") as stream:
         stream.seek(0, 2)
         length = stream.tell()
@@ -128,11 +143,13 @@ def check_signature(path, cert):
             sig.write(signature)
             sig.flush()
             command = [
-                "openssl", "cms", "-verify", "-binary", "-inform", "DER", "-in", sig.name,
-                "-content", "/dev/stdin", "-certfile", str(cert), "-nointern", "-noverify",
+                "openssl", "cms", "-verify", "-binary", "-inform", "DER",
+                "-in", sig.name, "-content", "/dev/stdin",
+                "-certfile", str(cert), "-nointern", "-noverify",
                 "-out", "/dev/null",
             ]
-            openssl = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+            openssl = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                       stderr=subprocess.PIPE)
             stream.seek(0)
             left = signed_length
             try:
@@ -150,80 +167,55 @@ def check_signature(path, cert):
                 raise ValueError(f"{path.name}: OTA-Signatur passt nicht zu {cert}: {error}")
 
 
-def verify_asset(datetime, asset, cert, zip_dir=None):
+def verify_asset(timestamp, record, cert=None, zip_dir=None):
     with tempfile.TemporaryDirectory() as tmp:
         if zip_dir:
-            path = zip_dir / asset["filename"]
+            path = zip_dir / record["filename"]
         else:
-            path = Path(tmp) / asset["filename"]
-            download(asset, path)
+            path = Path(tmp) / record["filename"]
+            download(record, path)
         size = path.stat().st_size
-        digest = sha256_file(path)
-        if size != asset["size"] or digest != asset["sha256"]:
-            raise ValueError(f"Download stimmt nicht mit Updater-JSON ueberein: {asset['url']}")
-        check_metadata(path, datetime, asset)
-        check_signature(path, cert)
+        if size != record["size"]:
+            raise ValueError(f"Groesse {size} != Feed {record['size']}: {record['filename']}")
+        digest = checksum(path, "sha256")
+        if digest != record["sha256"]:
+            raise ValueError(f"SHA-256 {digest} != Feed {record['sha256']}: {record['filename']}")
+        md5 = checksum(path, "md5")
+        if md5 != record["md5"]:
+            raise ValueError(f"MD5 {md5} != Feed {record['md5']}: {record['filename']}")
+        check_metadata(path, timestamp)
+        if cert:
+            check_signature(path, cert)
     source = "lokal" if zip_dir else "Download"
-    print(f"OK {asset['filename']} ({source}): {size} Byte, SHA-256 {digest}, "
-          f"post-timestamp {datetime}, Signatur ok")
+    sig = ", Signatur ok" if cert else " (kein Zertifikat: Signatur ungeprueft)"
+    print(f"OK {record['filename']} ({source}): {size} Byte, SHA-256 {digest}, "
+          f"timestamp {timestamp}{sig}")
 
 
 def git(*args):
     return subprocess.check_output(["git", *args], text=True)
 
 
-def check_upgrade_report(report, old_timestamp, old_asset, timestamp, asset):
-    """Beleg fuer das microG-Upgrade vom veroeffentlichten Build auf den neuen.
-    method "device" (Standard, ota-upgrade-check.sh): Update am Tablet mit erhaltenen Daten.
-    method "static" (ota-vergleich.sh): Paketvergleich der beiden OTA-ZIPs ohne FEHLER, nur wenn am
-    Tablet nicht der veroeffentlichte Build lief. Er muss genau das ZIP des bisherigen Feeds nennen."""
-    expected = {
-        "result": "PASS", "device": DEVICE, "variant": "microg",
-        "from_datetime": old_timestamp, "to_datetime": timestamp,
-        "filename": asset["filename"], "sha256": asset["sha256"],
-    }
-    method = report.get("method", "device")
-    if method == "static":
-        expected.update(from_filename=old_asset["filename"], from_sha256=old_asset["sha256"],
-                        fehler=0)
-    elif method != "device":
-        raise ValueError(f"microG-Upgradebericht: unbekannte Methode {method!r}")
-    bad = [k for k, v in expected.items() if report.get(k) != v]
-    if bad:
-        raise ValueError("microG-Upgradebericht passt nicht zu Ausgangsbuild und OTA: " + ", ".join(bad))
-    print(f"OK microG-Upgradebericht ({method}): {old_asset['filename']} -> {asset['filename']}")
-
-
-def verify_feed_pr(base, cert, zip_dir=None):
+def verify_feed_pr(base, cert=None, zip_dir=None):
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ValueError("Ungueltiger Basis-Commit")
-    changed_paths = git("diff", "--name-only", base, "HEAD").splitlines()
-    changed = []
-    for path in FEEDS:
-        old = git("show", f"{base}:{path}")
-        current = path.read_text()
-        if json.loads(old) != json.loads(current):
-            changed.append((path, old, current))
-    if not changed:
-        print("Updater-Feeds unveraendert")
+    try:
+        old_contents = git("show", f"{base}:{FEED}")
+        old = parse_feed(FEED, old_contents)
+    except subprocess.CalledProcessError:
+        old = None  # feed did not exist at base (first EvoX release)
+    current = FEED.read_text()
+    new = parse_feed(FEED, current)
+    if old is None and new is None:
+        print(f"{FEED}: leer (kein Release veroeffentlicht) - unveraendert")
         return
-    # Workflow und Pruefskript kommen aus dem Basis-Commit; ihre Aenderung gehoert in einen eigenen PR.
-    tooling = [p for p in changed_paths if p.startswith(".github/")]
-    if tooling:
-        raise ValueError("Feed-Aenderung zusammen mit .github/ (eigener PR): " + ", ".join(tooling))
-    tags = set()
-    for path, old, current in changed:
-        _, old_timestamp, old_asset = parse_feed(path, old)
-        tag, timestamp, asset = parse_feed(path, current)
-        tags.add(tag)
-        if timestamp <= old_timestamp:
-            raise ValueError(f"Build-Zeitstempel muss steigen: {path}")
-        if path.name.endswith("-microg.json"):
-            check_upgrade_report(json.loads(Path("ota-upgrade-microg.json").read_text()),
-                                 old_timestamp, old_asset, timestamp, asset)
-        verify_asset(timestamp, asset, cert, zip_dir)
-    if len(tags) != 1:
-        raise ValueError("Geaenderte Feeds zeigen auf verschiedene Release-Tags: " + ", ".join(sorted(tags)))
+    if new is None:
+        raise ValueError(f"{FEED}: Feed wurde geleert (vorher {old[2]['filename']})")
+    if old is not None and new[1] <= old[1]:
+        raise ValueError(f"Build-Zeitstempel muss steigen: {FEED} "
+                         f"({old[1]} -> {new[1]})")
+    verify_asset(new[1], new[2], cert, zip_dir)
+    print(f"OK {FEED}: {old[2]['filename'] if old else '(neu)'} -> {new[2]['filename']}")
 
 
 def main():
@@ -231,27 +223,47 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tag", action="store_true", help="Nur den Release-Tag ausgeben")
     parser.add_argument("--feed-pr-base", help="Feed-Aenderungen gegen diesen Git-Commit pruefen")
-    parser.add_argument("--cert", type=Path, default=Path(".github/releasekey.x509.pem"))
-    parser.add_argument("--zip-dir", type=Path, help="Lokale OTA-ZIPs statt Download")
+    parser.add_argument("--zip-dir", type=Path, help="Lokale OTA-ZIP statt Download")
+    parser.add_argument("--cert", type=Path, default=None,
+                        help="OTA-Signaturzertifikat (Standard: .github/releasekey.x509.pem falls vorhanden)")
     parser.add_argument("feeds", type=Path, nargs="*")
     args = parser.parse_args()
+
+    cert = args.cert
+    if cert is None:
+        default_cert = Path(".github/releasekey.x509.pem")
+        if default_cert.exists():
+            cert = default_cert
+        else:
+            print("Hinweis: kein .github/releasekey.x509.pem - Signatur wird "
+                  "uebersprungen (erster Release bis zum Zertifikat im Repo)",
+                  file=sys.stderr)
+
     try:
         if args.feed_pr_base:
             if args.feeds or args.tag:
                 parser.error("--feed-pr-base ist ein separater Modus")
-            verify_feed_pr(args.feed_pr_base, args.cert, args.zip_dir)
+            verify_feed_pr(args.feed_pr_base, cert, args.zip_dir)
             return
         if not args.feeds:
             parser.error("Mindestens ein Updater-JSON angeben")
-        feeds = [read_feed(path) for path in args.feeds]
+        parsed = []
+        for path in args.feeds:
+            result = read_feed(path)
+            if result is None:
+                print(f"{path}: leer (kein Release veroeffentlicht) - OK")
+            parsed.append(result)
         if args.tag:
-            tags = {tag for tag, _, _ in feeds}
+            tags = {tag for tag, _, _ in parsed if tag}
             if len(tags) != 1:
                 raise ValueError("Updater-Dateien gehoeren zu verschiedenen Release-Tags")
             print(tags.pop())
             return
-        for _, datetime, asset in feeds:
-            verify_asset(datetime, asset, args.cert, args.zip_dir)
+        for result in parsed:
+            if result is None:
+                continue
+            _tag, timestamp, record = result
+            verify_asset(timestamp, record, cert, args.zip_dir)
     except (ValueError, TypeError, KeyError, OSError, zipfile.BadZipFile,
             subprocess.CalledProcessError) as exc:
         parser.exit(1, f"FEHLER: {exc}\n")

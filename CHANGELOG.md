@@ -1,9 +1,70 @@
 # Changelog
 
-Unofficial LineageOS 24.0 (Android 17) for the Samsung Galaxy Tab S7 FE Wi-Fi (SM-T733, `gts7fewifi`).
+## Evolution X conversion — 2026-12-26 (no release published yet)
 
-Release tags follow `24.0-YYYYMMDD` (build date, same as `ro.lineage.version`). One release per month after
-syncing LineageOS; both variants of a release are built from the same sources and signed with the same keys.
+This repo, until today the build/OTA repo for the unofficial LineageOS 24.0
+releases below, is converted to **Evolution X** (`cnb`, Android 17,
+Evolution X 12.5) for the same tablet. No Evolution X ZIP has been published
+yet: the first build still needs a full sync/build and on-device boot test
+(see KNOWN_ISSUES.md). Everything needed to produce it is in place:
+
+- **Base**: Evolution-X/manifest `cnb` (tracks `lineage-24.0` /
+  `android-17.0.0_r1`), so the existing T733 trees build it unchanged in
+  shape — `lineage_gts7fewifi.mk` inheriting
+  `vendor/lineage/config/common_full_tablet_wifionly.mk` now resolves to
+  vendor_evolution + vendor_gms. Lunch target:
+  `lineage_gts7fewifi-cp2a-userdebug`, build with `m evolution`,
+  `EVO_BUILD_TYPE=Unofficial`.
+- **Evolver**: automatic from the EvoX manifest (`packages/apps/Evolver` +
+  Settings fork). Device additions are only display gating/identification:
+  Quick Tap off (no ColumbusService on a tablet), Settings maintainer
+  overlay ("Maintained by Brick098TheFirst").
+- **GApps built in, one variant**: `WITH_GMS=true` default takes
+  `gms_full_tablet_wifionly.mk` (full Pixel set). The `microg`/`vanilla`
+  split, their updater feeds and the microG upgrade report are removed;
+  `WITH_GMS=false` remains an unpublished developer flag. Optional
+  mini/pico GApps patch included in case the full set overflows the
+  8,321,499,136-byte dynamic group.
+- **Boot animation**: upstream's default (1080x360 @ 60fps strip, drawn
+  centred at its own size) regenerated at the full 2560x1600 panel
+  (`bootanimation/`, generator included) and selected via
+  `TARGET_BOOTANIMATION`. AOKP/CyanogenMod/RR/Slim styles stay built in;
+  larger styles remain downloadable in Evolver.
+- **Opensung palm rejection bundled ROM-native** (PalmRejectionFix pinned
+  `ff28efc...`, v2.7.0-dev): `opensungd` daemon as a vendor cc_binary run
+  by init from `/data/vendor/opensung` with its own SELinux domain,
+  manager priv-app as `android.uid.system` with direct state-dir IO,
+  dark static pen-cursor overlay. No Magisk/root. See
+  `docs/palm-rejection.md`. Host-verified: daemon logic tests pass
+  (289 checks) on the patched source; idle/reload/control behaviour
+  exercised on a host build.
+- **Patches & pins**: `manifests/gts7fewifi-evolution.xml` (device/common/
+  kernel/vendor-blob SHAs from the last LineageOS release's `lineage-24.0-ss`
+  heads + PalmRejectionFix) and `patches/evolution-cnb-20261226/` (device
+  tree, vendor/opensung x2, optional vendor/lineage mini-GApps), all
+  verified to `git am` cleanly at their pins.
+- **OTA**: single Evolution X feed `gts7fewifi.json` (`response[]` format,
+  currently empty until the first release), `scripts/generate-ota-json.py`,
+  CI checker rewritten for the EvoX format (size/MD5/SHA-256/metadata and,
+  once added, release-cert signature). The predecessor builds' release
+  cert was removed from the repo so nothing verifies against the old
+  LineageOS keys; first EvoX release publishes its own.
+- **Docs**: README/INSTALL rewritten (Format data from the old builds,
+  no separate GApps flash, recovery/updates notes carried over),
+  new FEATURES.md (every cnb feature, tablet gating), BUILDING.md
+  (sync/patch/build/release), KNOWN_ISSUES.md (carried-over device
+  issues + first-build checklist), `docs/palm-rejection.md`.
+
+Carried over unchanged from the LineageOS builds below: the pinned
+device/common/kernel/vendor trees (including the 2026-12-09 kernel,
+touch, display, charging-control and audio fixes), the samloader
+install method, and the "updates never replace recovery" limitation.
+
+---
+
+Predecessor builds: unofficial LineageOS 24.0 (Android 17) releases,
+tags `24.0-YYYYMMDD`, monthly, in `microg` and `vanilla` variants
+signed with the same keys. Their history is kept verbatim below.
 
 ## 24.0-20261209
 

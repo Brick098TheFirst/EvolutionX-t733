@@ -1,0 +1,272 @@
+From 7da5642753e9d9a1e64ef2ec96f91dbf90f52e70 Mon Sep 17 00:00:00 2001
+From: Brick098TheFirst <noreply@github.com>
+Date: Sat, 26 Dec 2026 19:24:34 +0000
+Subject: [PATCH] gts7fewifi: Evolution X (cnb) configuration and Opensung
+ bundling
+
+* Tablet boot animation: TARGET_BOOTANIMATION points at
+  bootanimation/bootanimation.zip (2560x1600, copied into this tree by
+  EvolutionX-t733 scripts/setup-build.sh from that repo's bootanimation/
+  directory - kept out of this patch so the zip is not committed twice).
+* No Quick Tap: TARGET_SUPPORTS_QUICK_TAP := false before the common
+  product config is inherited, so ColumbusService stays out.
+* Updater: drop the LineageOS lineage.updater.uri microg/vanilla block;
+  org.evolution.updater gets its feed from UpdaterResDevice
+  (updater_server_url -> Brick098TheFirst/EvolutionX-t733 gts7fewifi.json).
+* SettingsResDevice: build_maintainer_summary for About -> Maintained by.
+* Opensung (PalmRejectionFix ROM-native): opensungd + OpensungManager
+  packages, default config, launcher script, dark static pen-cursor
+  overlay and privapp permissions. Daemon SELinux policy via
+  vendor/opensung/sepolicy in BOARD_VENDOR_SEPOLICY_DIRS.
+* sec_e-pen.idc already declares touch.deviceType = touchScreen, which
+  the pen hover cursor needs; no change there.
+---
+ BoardConfig.mk                                |  8 ++++
+ ...pp-permissions-com.smileyface.opensung.xml | 26 ++++++++++++
+ device.mk                                     | 40 ++++++++++++++-----
+ resource-overlay/Settings/Android.bp          |  9 +++++
+ resource-overlay/Settings/AndroidManifest.xml | 11 +++++
+ .../Settings/res/values/strings.xml           | 14 +++++++
+ resource-overlay/Updater/Android.bp           |  9 +++++
+ resource-overlay/Updater/AndroidManifest.xml  | 11 +++++
+ .../Updater/res/values/strings.xml            | 14 +++++++
+ 9 files changed, 131 insertions(+), 11 deletions(-)
+ create mode 100644 configs/permissions/privapp-permissions-com.smileyface.opensung.xml
+ create mode 100644 resource-overlay/Settings/Android.bp
+ create mode 100644 resource-overlay/Settings/AndroidManifest.xml
+ create mode 100644 resource-overlay/Settings/res/values/strings.xml
+ create mode 100644 resource-overlay/Updater/Android.bp
+ create mode 100644 resource-overlay/Updater/AndroidManifest.xml
+ create mode 100644 resource-overlay/Updater/res/values/strings.xml
+
+diff --git a/BoardConfig.mk b/BoardConfig.mk
+index 4fcf49b..a3cdd20 100644
+--- a/BoardConfig.mk
++++ b/BoardConfig.mk
+@@ -51,6 +51,14 @@ VENDOR_SECURITY_PATCH := 2025-06-01
+ # SePolicy
+ BOARD_VENDOR_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/vendor
+ 
++# Evolution X (cnb), applied by EvolutionX-t733 patches/: Opensung
++# (PalmRejectionFix) daemon policy, and the tablet-sized Evolution X
++# boot animation (2560x1600 panel; vendor/lineage's default is a
++# 1080x360 phone strip drawn centred at its own size).
++BOARD_VENDOR_SEPOLICY_DIRS += vendor/opensung/sepolicy
++TARGET_BOOTANIMATION := $(DEVICE_PATH)/bootanimation/bootanimation.zip
++TARGET_INCLUDE_BOOT_ANIMATIONS := true
++
+ # Properties
+ # product.prop replaces the sm7325-common copy (phone values, duplicate
+ # assignments with different values are a build error). Keep the rest in sync.
+diff --git a/configs/permissions/privapp-permissions-com.smileyface.opensung.xml b/configs/permissions/privapp-permissions-com.smileyface.opensung.xml
+new file mode 100644
+index 0000000..6710e36
+--- /dev/null
++++ b/configs/permissions/privapp-permissions-com.smileyface.opensung.xml
+@@ -0,0 +1,26 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++  Opensung Manager (com.smileyface.opensung), ROM-bundled priv-app.
++
++  Only signature|privileged permissions belong here; normal permissions
++  (POST_NOTIFICATIONS, FOREGROUND_SERVICE*, RECEIVE_BOOT_COMPLETED,
++  QUERY_ALL_PACKAGES) are granted by the normalappop/runtime paths and
++  listing them here fails the privapp-permissions build check.
++  The app runs with android.uid.system (sharedUserId, ROM patch of
++  PalmRejectionFix), so this file is what lets PackageManager grant
++  these at install instead of the user being shown prompts.
++-->
++<permissions>
++    <privapp-permissions package="com.smileyface.opensung">
++        <!-- hover overlay windows / pen menu -->
++        <permission name="android.permission.SYSTEM_ALERT_WINDOW" />
++        <!-- which app is in front, for the per-app palm-rejection exceptions -->
++        <permission name="android.permission.PACKAGE_USAGE_STATS" />
++        <!-- enable its own screenshot accessibility service, keep Show touches on -->
++        <permission name="android.permission.WRITE_SECURE_SETTINGS" />
++        <!-- system key actions (back/home/recents) from the pen button / menu -->
++        <permission name="android.permission.INJECT_EVENTS" />
++        <!-- direct screencap fallback when the accessibility service is not connected -->
++        <permission name="android.permission.CAPTURE_VIDEO_OUTPUT" />
++    </privapp-permissions>
++</permissions>
+diff --git a/device.mk b/device.mk
+index 550b46d..d7b76a1 100644
+--- a/device.mk
++++ b/device.mk
+@@ -5,6 +5,11 @@
+ 
+ TARGET_IS_TABLET := true
+ 
++# Evolution X: no Quick Tap on this tablet (see above). Set here, in the
++# first inherited file, so the ?= defaults in vendor/gms and
++# vendor/lineage/config/evolution.mk do not turn ColumbusService on.
++TARGET_SUPPORTS_QUICK_TAP := false
++
+ # Stock T733XXS9DYF1 does not declare android.hardware.audio.pro
+ TARGET_EXCLUDES_PRO_AUDIO := true
+ 
+@@ -31,7 +36,9 @@ PRODUCT_PACKAGES += \
+     FrameworksResDevice \
+     Launcher3ResDevice \
+     SettingsProviderResDevice \
++    SettingsResDevice \
+     SystemUIResDevice \
++    UpdaterResDevice \
+     WifiResDevice
+ 
+ # AAPT
+@@ -68,17 +75,12 @@ PRODUCT_VENDOR_PROPERTIES += \
+ PRODUCT_VENDOR_PROPERTIES += \
+     ro.lmk.swap_compression_ratio=2
+ 
+-# Updater: one JSON per variant in Sujant-h/gts7fewifi-releases (repo root;
+-# lineage.updater.uri allows at most 91 chars), written by gts7fe-build
+-# scripts/updater-json.py. microG builds (WITH_GMS)
+-# and vanilla builds must not offer each other's packages.
+-ifeq ($(WITH_GMS),true)
+-GTS7FEWIFI_UPDATER_VARIANT := microg
+-else
+-GTS7FEWIFI_UPDATER_VARIANT := vanilla
+-endif
+-PRODUCT_PRODUCT_PROPERTIES += \
+-    lineage.updater.uri=https://raw.githubusercontent.com/Sujant-h/gts7fewifi-releases/main/{device}-$(GTS7FEWIFI_UPDATER_VARIANT).json
++# Updater (Evolution X): org.evolution.updater reads its feed URL from the
++# updater_server_url string, overridden by UpdaterResDevice in
++# resource-overlay/Updater (Brick098TheFirst/EvolutionX-t733 gts7fewifi.json,
++# Evolution X response[] format). The LineageOS lineage.updater.uri property
++# and the microg/vanilla variant split are not used by Evolution X: there is
++# one GApps build (WITH_GMS=true, the common_full_tablet_wifionly default).
+ 
+ # Init files
+ # Load WLAN through the shared early-init module loader.
+@@ -103,6 +105,22 @@ PRODUCT_COPY_FILES += \
+     $(LOCAL_PATH)/configs/idc/Vendor_04e8_Product_a035.idc:$(TARGET_COPY_OUT_VENDOR)/usr/idc/Vendor_04e8_Product_a035.idc \
+     $(LOCAL_PATH)/configs/keylayout/Vendor_04e8_Product_a035.kl:$(TARGET_COPY_OUT_VENDOR)/usr/keylayout/Vendor_04e8_Product_a035.kl
+ 
++# Opensung (PalmRejectionFix): Samsung-style palm rejection while the S Pen
++# hovers, bundled ROM-native (no Magisk). Daemon, manager priv-app and the
++# static pen-cursor overlay are defined in vendor/opensung (pinned in
++# EvolutionX-t733 manifests/gts7fewifi-evolution.xml); see
++# EvolutionX-t733 docs/palm-rejection.md.
++PRODUCT_PACKAGES += \
++    OpensungManager \
++    opensungd
++
++PRODUCT_COPY_FILES += \
++    vendor/opensung/config/default.conf:$(TARGET_COPY_OUT_VENDOR)/etc/opensung/default.conf \
++    vendor/opensung/opensungd.sh:$(TARGET_COPY_OUT_VENDOR)/etc/opensung/opensungd.sh \
++    vendor/opensung/cursor:$(TARGET_COPY_OUT_VENDOR)/etc/opensung/cursor \
++    vendor/opensung/vendor/spencursoroverlay/DarkCursor.apk:$(TARGET_COPY_OUT_PRODUCT)/overlay/OpensungCursor.apk \
++    $(LOCAL_PATH)/configs/permissions/privapp-permissions-com.smileyface.opensung.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/permissions/privapp-permissions-com.smileyface.opensung.xml
++
+ # Soong namespaces
+ PRODUCT_SOONG_NAMESPACES += \
+     $(LOCAL_PATH)
+diff --git a/resource-overlay/Settings/Android.bp b/resource-overlay/Settings/Android.bp
+new file mode 100644
+index 0000000..3fd9f54
+--- /dev/null
++++ b/resource-overlay/Settings/Android.bp
+@@ -0,0 +1,9 @@
++//
++// SPDX-FileCopyrightText: The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++runtime_resource_overlay {
++    name: "SettingsResDevice",
++    vendor: true,
++}
+diff --git a/resource-overlay/Settings/AndroidManifest.xml b/resource-overlay/Settings/AndroidManifest.xml
+new file mode 100644
+index 0000000..d55da39
+--- /dev/null
++++ b/resource-overlay/Settings/AndroidManifest.xml
+@@ -0,0 +1,11 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: The LineageOS Project
++     SPDX-License-Identifier: Apache-2.0
++-->
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    package="com.android.settings.overlay.device.evolution">
++    <overlay android:targetPackage="com.android.settings"
++             android:isStatic="true"
++             android:priority="600" />
++</manifest>
+diff --git a/resource-overlay/Settings/res/values/strings.xml b/resource-overlay/Settings/res/values/strings.xml
+new file mode 100644
+index 0000000..5d22501
+--- /dev/null
++++ b/resource-overlay/Settings/res/values/strings.xml
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: The Evolution X Project
++     SPDX-License-Identifier: Apache-2.0
++
++     Shows as Settings -> About -> "Maintained by" on this unofficial
++     build (build_maintainer_summary in packages/apps/Settings
++     res/values/evolution_strings.xml). If the OTA JSON names a
++     maintainer, Settings shows that instead.
++-->
++<resources>
++    <string name="build_maintainer_summary" translatable="false">Brick098TheFirst</string>
++    <string name="build_maintainer_donate_url" translatable="false">https://github.com/Brick098TheFirst</string>
++</resources>
+diff --git a/resource-overlay/Updater/Android.bp b/resource-overlay/Updater/Android.bp
+new file mode 100644
+index 0000000..2440bc4
+--- /dev/null
++++ b/resource-overlay/Updater/Android.bp
+@@ -0,0 +1,9 @@
++//
++// SPDX-FileCopyrightText: The Evolution X Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++runtime_resource_overlay {
++    name: "UpdaterResDevice",
++    product_specific: true,
++}
+diff --git a/resource-overlay/Updater/AndroidManifest.xml b/resource-overlay/Updater/AndroidManifest.xml
+new file mode 100644
+index 0000000..ba87a90
+--- /dev/null
++++ b/resource-overlay/Updater/AndroidManifest.xml
+@@ -0,0 +1,11 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: The Evolution X Project
++     SPDX-License-Identifier: Apache-2.0
++-->
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    package="org.evolution.updater.overlay.device">
++    <overlay android:targetPackage="org.evolution.updater"
++             android:isStatic="true"
++             android:priority="600" />
++</manifest>
+diff --git a/resource-overlay/Updater/res/values/strings.xml b/resource-overlay/Updater/res/values/strings.xml
+new file mode 100644
+index 0000000..399ff0f
+--- /dev/null
++++ b/resource-overlay/Updater/res/values/strings.xml
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: The Evolution X Project
++     SPDX-License-Identifier: Apache-2.0
++
++     Evolution X updater feed for this device: Brick098TheFirst/
++     EvolutionX-t733, single GApps build, Evolution X response[] JSON
++     (see scripts/generate-ota-json.py in that repo). {device} is
++     substituted by org.evolution.updater.
++-->
++<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
++    <string name="updater_server_url" translatable="false">https://raw.githubusercontent.com/Brick098TheFirst/EvolutionX-t733/main/gts7fewifi.json</string>
++    <string name="menu_changelog_url" translatable="false">https://raw.githubusercontent.com/Brick098TheFirst/EvolutionX-t733/main/CHANGELOG.md</string>
++</resources>
+-- 
+2.39.5
+
